@@ -1,0 +1,383 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <vector>
+#include <NTPClient.h>
+#include <WiFiUdp.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// -------- WIFI --------
+const char* ssid = "Redmi Erik";
+const char* password = "erik4132";
+const char* serverURL = "https://script.google.com/macros/s/AKfycbxj8o-GFQGnMT7FdS3aS-8S8m1ezpGl-kMvf1ISZOcmaIbuArOL18KGrhEhvlup-XUU/exec";
+
+// -------- PINOS --------
+#define CARGA 14
+#define ZERO_CROSS 27
+#define ONE_WIRE_BUS 25
+
+#define ENC_DT 15
+#define ENC_CLK 2
+#define ENC_SW 5
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// -------- SENSOR --------
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+
+// -------- TEMPO --------
+WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "a.st1.ntp.br", -10800);
+
+// -------- BUFFER --------
+struct Leitura {
+  float temperatura;
+  int potencia;
+  float tensao;
+  String statusWifi;
+  String hora;
+};
+std::vector<Leitura> buffer;
+
+// -------- TRIAC --------
+volatile int power = 0;
+int powerSet = 70;
+volatile unsigned long ultimoZero = 0;
+
+// -------- TEMPERATURA --------
+float temp = 0;
+
+// -------- PID --------
+float setpoint = 50;
+float erro = 0, erroAnterior = 0;
+float integral = 0, derivada = 0;
+float Kp = 0.7;
+float Ki = 0.16;
+float Kd = 2;
+float potenciaPID = 0;
+bool modoPID = false;
+
+void PID() {
+  erro = setpoint - temp;
+
+  integral += erro;
+  derivada = erro - erroAnterior;
+  
+  if (integral > 250) integral = 250;
+  if (integral < 0) integral = 0;
+
+  potenciaPID = (Kp * erro) + (Ki * integral) + (Kd * derivada) + 26;
+
+  erroAnterior = erro;
+
+  if (potenciaPID > 100) potenciaPID = 100;
+  if (potenciaPID < 0) potenciaPID = 0;
+  
+}
+
+// -------- ENCODER --------
+volatile int encoderPos = 0;
+volatile bool encoderChanged = false;
+int lastCLK;
+unsigned long lastEncoderTime = 0;
+const int debounceDelay = 2;
+
+// -------- ESTADOS --------
+enum Estado { MENU, AJUSTE, EXECUTANDO, FERMENTACAO, MONITORAMENTO, INFO };
+Estado estadoAtual = MENU;
+
+int menuPos = 0;
+
+// -------- TEMPO --------
+unsigned long lastSend = 0;
+unsigned long lastHttp = 0;
+unsigned long lastTemp = 0;
+unsigned long lastPID = 0;
+
+// -------- TRIAC --------
+void IRAM_ATTR zero_cross_int()
+{
+  unsigned long agora = micros();
+  if (agora - ultimoZero < 7900) return;
+  ultimoZero = agora;
+
+  int p = power;
+
+  if (p <= 0) return;
+
+  if (p >= 255) {
+    digitalWrite(CARGA, HIGH);
+    delayMicroseconds(50);
+    digitalWrite(CARGA, LOW);
+    return;
+  }
+
+  int t = 32 * (256 - p);
+  delayMicroseconds(t);
+
+  digitalWrite(CARGA, HIGH);
+  delayMicroseconds(50);
+  digitalWrite(CARGA, LOW);
+}
+
+// -------- SETUP --------
+void setup()
+{
+  Serial.begin(115200);
+
+  pinMode(CARGA, OUTPUT);
+  pinMode(ZERO_CROSS, INPUT_PULLUP);
+
+  pinMode(ENC_DT, INPUT_PULLUP);
+  pinMode(ENC_CLK, INPUT_PULLUP);
+  pinMode(ENC_SW, INPUT_PULLUP);
+
+  attachInterrupt(digitalPinToInterrupt(ZERO_CROSS), zero_cross_int, FALLING);
+
+  Wire.begin(21,22);
+  lcd.init();
+  lcd.backlight();
+
+  sensors.begin();
+
+  lcd.print("Conectando WiFi");
+  WiFi.begin(ssid, password);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    lcd.setCursor(0,1);
+    lcd.print("...");
+  }
+
+  timeClient.begin();
+
+  lcd.clear();
+  lcd.print("Sistema OK");
+  delay(1000);
+  lcd.clear();
+
+  lastCLK = digitalRead(ENC_CLK);
+}
+
+// -------- LOOP --------
+void loop()
+{
+  timeClient.update();
+
+  // -------- ENCODER --------
+  int clk = digitalRead(ENC_CLK);
+
+  if (clk != lastCLK && millis() - lastEncoderTime > debounceDelay) {
+    if (clk == HIGH) {
+      if (digitalRead(ENC_DT) != clk) encoderPos++;
+      else encoderPos--;
+      encoderChanged = true;
+    }
+    lastEncoderTime = millis();
+  }
+  lastCLK = clk;
+
+  // -------- SENSOR --------
+  if (millis() - lastTemp > 1000) {
+    sensors.requestTemperatures();
+    temp = sensors.getTempCByIndex(0);
+    lastTemp = millis();
+  }
+
+  // -------- PID FORA DA INTERRUPÇÃO --------
+  if (modoPID && millis() - lastPID > 200) {
+    lastPID = millis();
+    PID();
+    power = map(potenciaPID, 0, 100, 22, 255);
+  }
+
+  // -------- FERMENTAÇÃO --------
+  if (estadoAtual == FERMENTACAO) {
+    power = 0;
+    modoPID = false;
+  }
+
+  // -------- MENU --------
+  if (estadoAtual == MENU && encoderChanged) {
+    menuPos += encoderPos;
+
+    if (menuPos < 0) menuPos = 3;
+    if (menuPos > 3) menuPos = 0;
+
+    encoderPos = 0;
+    encoderChanged = false;
+  }
+
+  // -------- PRE AQUEC --------
+  if (estadoAtual == AJUSTE && encoderChanged) {
+    setpoint += encoderPos;
+
+    if (setpoint > 120) setpoint = 120;
+    if (setpoint < 20) setpoint = 20;
+
+    encoderPos = 0;
+    encoderChanged = false;
+  }
+
+  // -------- MONITORAMENTO --------
+  if (estadoAtual == MONITORAMENTO) {
+    modoPID = true;
+  }
+
+  // -------- CLICK --------
+  if (digitalRead(ENC_SW) == LOW) {
+    delay(200);
+
+    if (estadoAtual == MENU) {
+      if (menuPos == 0) estadoAtual = AJUSTE;
+      if (menuPos == 1) estadoAtual = FERMENTACAO;
+      if (menuPos == 2) estadoAtual = MONITORAMENTO;
+      if (menuPos == 3) estadoAtual = INFO;
+    }
+    else if (estadoAtual == AJUSTE) {
+      estadoAtual = EXECUTANDO;
+      modoPID = true;
+    }
+    else {
+      estadoAtual = MENU;
+      power = 0;
+      modoPID = false;
+    }
+
+    lcd.clear();
+  }
+
+  // -------- DISPLAY --------
+  static unsigned long lastDisplay = 0;
+
+  if (millis() - lastDisplay > 200) {
+    lastDisplay = millis();
+
+    switch (estadoAtual) {
+
+      case MENU:
+        lcd.setCursor(0,0);
+        lcd.print(menuPos == 0 ? "> Pre Aquec     " : "  Pre Aquec     ");
+
+        lcd.setCursor(0,1);
+        if (menuPos == 1) lcd.print("> Fermentacao ");
+        else if (menuPos == 2) lcd.print("> Monitoramento");
+        else if (menuPos == 3) lcd.print("> Info Sistema");
+        else lcd.print("  Fermentacao ");
+      break;
+
+      case AJUSTE:
+        lcd.setCursor(0,0);
+        lcd.print("Set:");
+        lcd.print(setpoint,1);
+        lcd.print("C   ");
+
+        lcd.setCursor(0,1);
+        lcd.print("Temp:");
+        lcd.print(temp,1);
+        lcd.print("C   ");
+      break;
+
+  case EXECUTANDO:
+  lcd.setCursor(0,0);
+  lcd.print("Pre Aquec ");
+  lcd.print((int)potenciaPID);
+  lcd.print("%   ");
+
+  lcd.setCursor(0,1);
+  lcd.print("T:");
+  lcd.print((int)temp);
+  lcd.print(" S:");
+  lcd.print((int)setpoint);
+  lcd.print("   ");
+break;
+      case FERMENTACAO:
+        lcd.setCursor(0,0);
+        lcd.print(timeClient.getFormattedTime());
+
+        lcd.setCursor(0,1);
+        lcd.print("Temp:");
+        lcd.print(temp,1);
+        lcd.print("C   ");
+      break;
+
+      case MONITORAMENTO:
+        lcd.setCursor(0,0);
+        lcd.print("Pot:");
+        lcd.print((int)potenciaPID);
+        lcd.print("%   ");
+
+        lcd.setCursor(0,1);
+        lcd.print("Temp:");
+        lcd.print(temp,1);
+        lcd.print("C   ");
+      break;
+
+      case INFO:
+        lcd.setCursor(0,0);
+        lcd.print("Sistema OK");
+
+        lcd.setCursor(0,1);
+        lcd.print(WiFi.status() == WL_CONNECTED ? "WiFi ON " : "WiFi OFF");
+      break;
+    }
+  }
+
+  // -------- BUFFER --------
+  if ((estadoAtual == FERMENTACAO || estadoAtual == MONITORAMENTO) 
+      && millis() - lastSend > 15000) {
+
+    lastSend = millis();
+
+    int porcentagem;
+    float tensao;
+
+    if (estadoAtual == FERMENTACAO) {
+      porcentagem = 0;
+      tensao = 0;
+    } else {
+      porcentagem = (int)potenciaPID;
+      tensao = (porcentagem / 100.0) * 220.0;
+    }
+
+    buffer.push_back({
+      temp,
+      porcentagem,
+      tensao,
+      WiFi.status() == WL_CONNECTED ? "Online" : "Offline",
+      timeClient.getFormattedTime()
+    });
+  }
+
+  // -------- ENVIO --------
+  if ((estadoAtual == FERMENTACAO || estadoAtual == MONITORAMENTO) &&
+      WiFi.status() == WL_CONNECTED &&
+      !buffer.empty() &&
+      millis() - lastHttp > 2000) {
+
+    lastHttp = millis();
+
+    Leitura d = buffer.front();
+
+    HTTPClient http;
+
+    String json = "{\"dados\":[\"" 
+                  + String(d.temperatura) + "\",\"" 
+                  + String(d.potencia) + "\",\"" 
+                  + String(d.tensao,0) + "\",\"" 
+                  + d.statusWifi + "\",\"" 
+                  + d.hora + "\"]}";
+
+    http.begin(serverURL);
+    int code = http.POST(json);
+    http.end();
+
+    if (code > 0) buffer.erase(buffer.begin());
+
+    Serial.println(json);
+  }
+}
